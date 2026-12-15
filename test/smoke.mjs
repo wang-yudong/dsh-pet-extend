@@ -1200,6 +1200,48 @@ async function checkClientSettingsSection() {
   for (const dispose of disposers) dispose();
 }
 
+/** 输入桥不能占用官方语音输入的 single 槽位（conversation.input.activity priority 0）。 */
+async function checkClientInputBridgeSlot() {
+  browserStubs();
+  globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ ok: true, events: [] }) });
+  const injected = [];
+  const registered = [];
+  const slots = {
+    inject(name, generator) {
+      injected.push(name);
+      Array.from(generator());
+      return () => {};
+    },
+    register(options, component) {
+      registered.push({ options, component });
+      return { dispose() {} };
+    },
+  };
+  const React = {
+    createElement(tag, props, ...children) { return { tag, props, children }; },
+    useEffect() {},
+  };
+  await import(new URL('./lib/client.js?input-bridge=1', ROOT).href);
+  const plugin = globalThis.__loaded.factory(() => React);
+  const disposers = [];
+  const ctx = {
+    slots,
+    get: () => undefined,
+    effect: (fn) => { const dispose = fn(); disposers.push(dispose); return dispose; },
+  };
+  plugin.apply(ctx);
+  await tick(50);
+
+  assert.ok(injected.includes('conversation.input.overlay'), '输入桥没有注册到 overlay 列表槽');
+  assert.ok(!injected.includes('conversation.input.activity'), '输入桥仍占用官方语音输入的 activity 槽');
+  const bridge = registered.find((entry) => entry.options.name === 'conversation.input.overlay');
+  assert.ok(bridge, 'overlay 槽没有输入桥条目');
+  assert.equal(bridge.options.id, 'pet-extend-input-bridge');
+  assert.equal(bridge.options.priority, undefined, '不要指定 priority，避免和官方条目冲突');
+  assert.equal(bridge.component({}), null, '输入桥必须是隐形组件');
+  for (const dispose of disposers) dispose();
+}
+
 async function checkClientOpensOriginalChat(available = true) {
   browserStubs();
   const calls = [];
@@ -1743,6 +1785,7 @@ await checkClientWakeAudio();
 await checkClientWakeAudio(true); // 第一档约束抛 NotFoundError 时降级重试
 await checkClientWakeAudio(false, false); // 长轮询事件完全失效时，仍应从 audio 响应打开对话
 await checkClientSettingsSection();
+await checkClientInputBridgeSlot();
 await checkSpeechBridgeUnit();
 await checkVoiceRoutes();
 await checkVoiceEndpoint();
