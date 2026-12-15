@@ -118,7 +118,10 @@ async function checkRoute() {
     assert.match(html, /推理依赖不可用/, '设置页缺少推理依赖诊断');
     assert.match(html, /diagText/, '设置页缺少唤醒事件/打开结果诊断');
     assert.match(html, /reactTestBtn/, '设置页缺少唤醒反应测试按钮');
+    assert.match(html, /broadcastReactionInBrowser/, '测试反应未走浏览器同源投递');
+    assert.match(html, /api\/reaction\/result/, '浏览器投递结果没有回报宿主诊断');
     assert.match(html, /data\.reaction/, '设置页缺少唤醒反应诊断');
+    assert.doesNotMatch(html, /DSH 拒绝了宿主调用桌宠接口/, '旧的宿主侧报错文案应移除');
     assert.doesNotMatch(html, /id="sensitivity"/, '识别灵敏度下拉框应已移除');
     assert.doesNotMatch(html, /useRecommended|recommendedWords/, '官方样例唤醒词下拉框应已移除');
     assert.doesNotMatch(html, /<option[^>]*>\s*小爱同学/, '官方样例唤醒词下拉框应已移除');
@@ -856,12 +859,15 @@ async function checkSettingsFlow() {
     assert.ok(['我在', '你好'].includes(voiced.reactionText), '唤醒反应文案应保持原样');
     assert.equal((await gapEvents).events.length, 0, '语音任务开启时不应再打开桌宠对话');
 
-    // 4.7 客户端在唤醒反应播完后请求切「我在听」；没有桌宠时如实回报原因。
+    // 4.7 客户端在唤醒反应播完后请求切「我在听」；宿主只给浏览器投递计划，不再自己找宠物。
     const listening = await fetch(base + '/dsh-pet-extend/api/voice/listen', {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text: '我在听' }),
     });
-    assert.equal(listening.status, 400);
-    assert.equal((await listening.json()).reason, 'no-pet');
+    assert.equal(listening.status, 200);
+    const listenPlan = await listening.json();
+    assert.equal(listenPlan.deliver, 'browser');
+    assert.equal(listenPlan.text, '我在听');
+    assert.equal(listenPlan.anim, false, '「我在听」只切气泡，不播联动动画');
     // 听命令期间宿主会抑制唤醒反应；这个窗口必须能开、也必须能关，
     // 否则下一次唤醒会被静默掉（表现就是「唤醒反应没了」）。
     const duringListen = await (await fetch(base + '/dsh-pet-extend/api/voice/status')).json();
@@ -997,6 +1003,7 @@ async function checkClientWakeAudio(micFallback = false, menuEvents = true) {
 
   const calls = [];
   const openedTabs = [];
+  const broadcasts = [];
   let menuPolls = 0;
   globalThis.fetch = async (rawUrl, init = {}) => {
     const url = new URL(rawUrl);
@@ -1007,7 +1014,18 @@ async function checkClientWakeAudio(micFallback = false, menuEvents = true) {
     } else if (url.pathname.endsWith('/api/kws/session') && init.method === 'POST') {
       body = { ok: true, sessionId: 's1', sampleRate: 16000 };
     } else if (url.pathname.endsWith('/api/kws/audio')) {
-      body = { ok: true, detected: true, keyword: '大肥鱼', triggered: true, reactionText: '我在' };
+      body = {
+        ok: true, detected: true, keyword: '大肥鱼', triggered: true,
+        reaction: { ok: true, deliver: 'browser', text: '我在', anim: true, speak: false, duration: 8000 },
+        reactionText: '我在',
+      };
+    } else if (url.pathname.endsWith('/dsh-pet-7340/config')) {
+      body = { pets: [{ id: 'pet-1', display: 'desktop' }], voiceName: 'edge/zh-CN-XiaoyiNeural', voiceVolume: 0.7 };
+    } else if (url.pathname.endsWith('/dsh-pet-7340/voice/voices')) {
+      body = { ok: true, providers: [{ id: 'edge', voices: [{ id: 'edge/zh-CN-XiaoyiNeural' }] }] };
+    } else if (url.pathname.endsWith('/dsh-pet-7340/broadcast')) {
+      broadcasts.push({ url, body: JSON.parse(init.body || '{}') });
+      body = { ok: true };
     } else if (url.pathname.endsWith('/api/menu-event')) {
       menuPolls += 1;
       body = menuEvents && menuPolls === 1
@@ -1091,6 +1109,15 @@ async function checkClientWakeAudio(micFallback = false, menuEvents = true) {
   assert.equal(audioCall.init.headers['content-type'], 'application/octet-stream');
   assert.equal(audioCall.init.body.length, KWS_CHUNK * 2);
   assert.ok(calls.some((call) => call.url.pathname.endsWith('/api/kws/session') && call.init.method === 'POST'));
+  // 气泡必须由浏览器同源请求 dsh-pet：宿主侧在新版 DSH 下会 401。
+  assert.equal(broadcasts.length, 1, '唤醒后浏览器应发一次 /dsh-pet-7340/broadcast');
+  assert.equal(broadcasts[0].url.searchParams.get('pet'), 'pet-1');
+  assert.equal(broadcasts[0].url.searchParams.get('surface'), 'desktop', '/broadcast 必须带 ?surface=');
+  assert.equal(broadcasts[0].body.text, '我在');
+  assert.equal(broadcasts[0].body.anim, true);
+  assert.equal(broadcasts[0].body.speak, false);
+  assert.ok(calls.some((call) => call.url.pathname.endsWith('/api/reaction/result') &&
+    JSON.parse(call.init.body || '{}').ok === true), '浏览器投递结果没有回报宿主');
   assert.deepEqual(openedTabs, ['pet-chat'], '语音唤醒没有打开原本的桌宠对话（或重复打开）');
   assert.ok(calls.some((call) => call.url.pathname.endsWith('/api/open-result') &&
     call.init.body && JSON.parse(call.init.body).source === 'audio-reply'),
@@ -1295,50 +1322,13 @@ async function checkClientOpensOriginalChat(available = true) {
   for (const dispose of disposers) dispose();
 }
 
-/** 命中唤醒词且声纹通过（或无声纹时直接触发）后，应通过 dsh-pet 的 /broadcast 接口播放联动动画+气泡+朗读。 */
+/** 唤醒命中后，宿主只生成浏览器投递计划；即使 dsh-pet 路由全部 401，也不应自己发请求。 */
 async function checkWakeReaction() {
-  const broadcasts = [];
-  const wakes = [];
-  let sleeping = true; // 第一次广播模拟「睡觉中被门禁挡住」，验证叫醒后重试
+  const petCalls = [];
   const pet = createServer((req, res) => {
-    const url = new URL(req.url, 'http://127.0.0.1');
-    const send = (body) => {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify(body));
-    };
-    if (url.pathname === '/dsh-pet-7340/config' && req.method === 'GET') {
-      // dsh-pet 0.4.x 的 /config 是扁平结构（pets 在顶层）——升级后曾因此一只宠物都发现不到。
-      send({
-        pets: [{ id: 'pet-1', name: '肥鱼', display: 'desktop' }, { id: 'pet-2', name: '喵', display: 'none' }],
-        voiceName: 'edge/zh-CN-XiaoyiNeural',
-      });
-      return;
-    }
-    if (url.pathname === '/dsh-pet-7340/voice/voices' && req.method === 'GET') {
-      send({ ok: true, providers: [{ id: 'edge', name: 'Edge', voices: [{ id: 'edge/zh-CN-XiaoyiNeural' }] }] });
-      return;
-    }
-    if (url.pathname === '/dsh-pet-7340/wake' && req.method === 'POST') {
-      wakes.push(url.searchParams.get('pet'));
-      sleeping = false;
-      send({ ok: true, sleeping: false });
-      return;
-    }
-    if (url.pathname === '/dsh-pet-7340/broadcast' && req.method === 'POST') {
-      const chunks = [];
-      req.on('data', (c) => chunks.push(c));
-      req.on('end', () => {
-        const surface = url.searchParams.get('surface');
-        broadcasts.push({ pet: url.searchParams.get('pet'), surface, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) });
-        // /broadcast 的 ?surface= 必填：缺了就是 bad-request（这正是旧版没反应的根因）。
-        if (!surface) return send({ ok: false, reason: 'bad-request' });
-        if (sleeping) return send({ ok: false, reason: 'sleeping' });
-        send({ ok: true });
-      });
-      return;
-    }
-    res.writeHead(404);
-    res.end();
+    petCalls.push(req.url);
+    res.writeHead(401, { 'content-type': 'text/plain' });
+    res.end('unauthorized');
   });
   await new Promise((resolve) => pet.listen(0, '127.0.0.1', resolve));
 
@@ -1374,27 +1364,33 @@ async function checkWakeReaction() {
       body: Buffer.alloc(3200),
     }).then((r) => r.json());
     assert.equal(audio.triggered, true, '唤醒未触发');
-    await tick(250);
-    assert.equal(broadcasts.length, 2, '睡觉时应先叫醒再重发一次广播');
-    assert.equal(broadcasts[0].surface, 'desktop', '广播必须带 ?surface=，且按 display 选 desktop');
-    assert.equal(broadcasts[1].surface, 'desktop');
-    assert.equal(broadcasts[1].pet, 'pet-1', '应发给已显示的那只（display=none 的跳过）');
-    assert.equal(broadcasts[1].body.anim, true, '反应应联动动画');
-    // 朗读改由客户端本地 Web Speech 完成：不再让宿主走易失败的 Edge 在线合成。
-    assert.equal(broadcasts[1].body.speak, false, '不应让宿主合成语音（Edge 常 429）');
-    assert.ok(['我在', '你好'].includes(broadcasts[1].body.text), '默认回应应是「我在 / 你好」之一');
-    // 回应文案随 audio 响应回传给客户端本地朗读。
-    assert.equal(audio.reactionText, broadcasts[1].body.text, 'audio 响应应带回本地朗读文案');
-    assert.deepEqual(wakes, ['pet-1'], '睡觉时应先调用 /wake 叫醒');
+    const plan = audio.reaction;
+    assert.ok(plan, 'audio 响应未带回浏览器投递计划');
+    assert.equal(plan.ok, true);
+    assert.equal(plan.deliver, 'browser', '气泡应由浏览器投递');
+    assert.equal(plan.speak, false, '不应让宿主合成语音（Edge 常 429）');
+    assert.equal(plan.anim, true, '反应应联动动画');
+    assert.ok(['我在', '你好'].includes(plan.text), '默认回应应是「我在 / 你好」之一');
+    assert.equal(audio.reactionText, plan.text, '朗读文案与气泡文案应一致');
+    assert.deepEqual(petCalls, [], '宿主不应直接请求 dsh-pet（新版 DSH 会 401）');
 
-    // 手动测试端点：不必真的喊唤醒词，也能触发一次反应
+    // 手动测试端点：只生成计划，真正投递由设置页在浏览器上下文完成。
     const manual = await fetch(base + '/dsh-pet-extend/api/kws/react', { method: 'POST' }).then((r) => r.json());
     assert.equal(manual.ok, true, '手动测试反应失败');
+    assert.equal(manual.deliver, 'browser');
     assert.ok(['我在', '你好'].includes(manual.text), '手动测试也应随机「我在 / 你好」');
-    assert.equal(broadcasts.length, 3, '手动测试应再发一次广播');
+    assert.deepEqual(petCalls, [], '手动测试也不应让宿主请求 dsh-pet');
 
-    // reactEnabled=false 时不发广播，仅打开对话
-    broadcasts.length = 0;
+    const reported = await jsonPost(base, 'api/reaction/result', {
+      ok: true, text: manual.text, petId: 'pet-1', surface: 'desktop', deliver: 'browser',
+    });
+    assert.equal(reported.reaction.ok, true, '浏览器投递结果没有写回诊断');
+    const statusAfter = await (await fetch(base + '/dsh-pet-extend/api/status')).json();
+    assert.equal(statusAfter.kws.reaction.petId, 'pet-1');
+    assert.equal(statusAfter.kws.reaction.surface, 'desktop');
+    assert.deepEqual(petCalls, [], '诊断回报不应触发宿主访问 dsh-pet');
+
+    // reactEnabled=false 时只关反应，不影响语音任务配置下发。
     writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({
       enabled: true, reactEnabled: false, wakeWords: ['大肥鱼'], speakerThreshold: 0.5, cooldownMs: 0,
     }));
@@ -1404,14 +1400,34 @@ async function checkWakeReaction() {
       body: Buffer.alloc(3200),
     }).then((r) => r.json());
     assert.equal(audio2.triggered, true);
-    await tick(150);
-    assert.equal(broadcasts.length, 0, 'reactEnabled=false 时不应发反应广播');
+    assert.ok(audio2.reaction, '关闭反应时仍应回报一个计划供客户端判断');
+    assert.equal(audio2.reaction.ok, false);
+    assert.equal(audio2.reaction.reason, 'disabled');
+    assert.equal(audio2.reactionText, undefined, '关闭反应时不应再朗读');
+    assert.deepEqual(petCalls, [], '关闭反应后宿主更不应请求 dsh-pet');
   } finally {
     server.close();
     pet.close();
     rmSync(dataDir, { recursive: true, force: true });
     rmSync(modelDir, { recursive: true, force: true });
   }
+}
+
+/** 设置页「测试反应」先拿宿主计划，再由浏览器同源请求 dsh-pet；真实唤醒同理。 */
+function checkSettingsPageBrowserReaction() {
+  const html = readFileSync(pathOf('lib/pages/settings.html'), 'utf8');
+  assert.match(html, /request\('api\/kws\/react'[\s\S]{0,500}broadcastReactionInBrowser\(plan\)/,
+    '测试按钮没有把宿主计划交给浏览器投递');
+  assert.match(html, /petBase \+ '\/config'/, '设置页未从浏览器读 dsh-pet 配置');
+  assert.match(html, /var path = '\/broadcast\?pet='/, '设置页未从浏览器发 /broadcast');
+  assert.match(html, /petPost\('\/wake\?pet='/, '睡觉中应先 /wake 再重发');
+  assert.match(html, /api\/reaction\/result/, '设置页未回报投递结果');
+  assert.doesNotMatch(html, /DSH 拒绝了宿主调用桌宠接口/, '旧的重启提示应移除');
+
+  const client = readFileSync(pathOf('lib/client.js'), 'utf8');
+  assert.match(client, /deliverReactionInBrowser/, '真实唤醒未走浏览器投递');
+  assert.match(client, /fetch\(petBase\(\) \+ '\/config'/, '客户端未从浏览器读 dsh-pet 配置');
+  assert.doesNotMatch(client, /broadcastBubble/, '客户端不应再走宿主侧广播');
 }
 
 /** 声纹校验取最响段：静音/回放音不应把 embedding 稀释到误拒。 */
@@ -1779,6 +1795,7 @@ await checkKwsRoute();
 await checkSettingsFlow();
 await checkEnrollErrorReply();
 await checkWakeReaction();
+await checkSettingsPageBrowserReaction();
 await checkClientOpensOriginalChat(true);
 await checkClientOpensOriginalChat(false);
 await checkClientWakeAudio();

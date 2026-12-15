@@ -326,16 +326,110 @@
     node.textContent = value || '';
     node.className = 'msg' + (kind ? ' ' + kind : '');
   }
-  // 唤醒回应朗读：与正常触发同一套——优先 dsh-pet 的 /voice/speak（音色跟随其 voiceName + 缓存），
-  // 失败再退回系统 Web Speech。测试按钮走这里，保证和真实唤醒体验一致。
+  // 桌宠气泡与朗读都在浏览器上下文投递：新版 DSH 的宿主侧 fetch 连插件路由都会 401，
+  // 而这里与 dsh-pet 同源、自带登录 Cookie（/voice/speak 一直可用就是证据）。
   var petBase = (at >= 0 ? location.pathname.slice(0, at) : '') + '/dsh-pet-7340';
+  function petTargetsFromConfig(cfg) {
+    var root = cfg && typeof cfg === 'object' ? cfg : {};
+    var main = root.main && typeof root.main === 'object' ? root.main : root;
+    var raw = Array.isArray(root.pets) ? root.pets : (Array.isArray(main.pets) ? main.pets : []);
+    var seen = {};
+    var targets = [];
+    raw.forEach(function (item) {
+      if (!item || typeof item !== 'object') return;
+      var id = String(item.id || item.petId || item.name || '').trim();
+      if (!id || seen[id]) return;
+      seen[id] = true;
+      targets.push({ id: id, display: String(item.display || '') });
+    });
+    return targets;
+  }
+  function pickPetTargets(configuredId, pets) {
+    var shown = pets.filter(function (pet) {
+      return pet.display === 'desktop' || pet.display === 'web' || pet.display === 'both';
+    });
+    var pool = shown.length ? shown : pets;
+    var id = String(configuredId || '').trim();
+    if (!id) return pool;
+    var found = pool.filter(function (pet) { return pet.id === id; })[0]
+      || pets.filter(function (pet) { return pet.id === id; })[0];
+    return [found || { id: id, display: '' }];
+  }
+  function reactionSurface(display) {
+    if (display === 'desktop' || display === 'both') return 'desktop';
+    if (display === 'web') return 'web';
+    return 'any';
+  }
+  function petPost(path, body) {
+    return fetch(new URL(petBase + path, location.origin).href, {
+      method: 'POST', credentials: 'same-origin',
+      headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    }).then(function (res) {
+      if (!res) return { ok: false, reason: 'no-response' };
+      return res.json().catch(function () { return null; }).then(function (data) {
+        return data && typeof data === 'object' ? data : { ok: false, reason: 'bad-response', status: res.status };
+      });
+    });
+  }
+  function reportReaction(result) {
+    return request('api/reaction/result', { method: 'POST', json: result }).catch(function () { return null; });
+  }
+  function broadcastReactionInBrowser(plan) {
+    if (!plan || plan.ok === false || !plan.text) {
+      return Promise.resolve({ ok: false, reason: 'reaction-disabled', text: plan && plan.text || '' });
+    }
+    var text = String(plan.text).trim();
+    var body = { text: text, anim: plan.anim !== false, speak: false, duration: Number(plan.duration) || 8000 };
+    return fetch(new URL(petBase + '/config', location.origin).href, { cache: 'no-store', credentials: 'same-origin' })
+      .then(function (res) {
+        if (!res || !res.ok) {
+          return { ok: false, reason: res && res.status === 401 ? 'pet-api-unauthorized' : 'pet-config-failed' };
+        }
+        return res.json().catch(function () { return null; });
+      })
+      .then(function (cfg) {
+        var targets = pickPetTargets(plan.petId, petTargetsFromConfig(cfg));
+        if (!targets.length) return { ok: false, reason: 'no-pet' };
+        var chain = Promise.resolve({ ok: false, reason: 'not-sent' });
+        targets.forEach(function (pet) {
+          chain = chain.then(function (last) {
+            if (last && last.ok) return last;
+            var surface = reactionSurface(pet.display);
+            var path = '/broadcast?pet=' + encodeURIComponent(pet.id) + '&surface=' + surface;
+            return petPost(path, body).then(function (data) {
+              if (data && data.reason === 'sleeping') {
+                return petPost('/wake?pet=' + encodeURIComponent(pet.id)).then(function () {
+                  return petPost(path, body);
+                });
+              }
+              return data;
+            }).then(function (data) {
+              var merged = Object.assign({}, data || {}, { petId: pet.id, surface: surface });
+              return merged.ok === true ? Object.assign(merged, { text: text, deliver: 'browser' }) : merged;
+            });
+          });
+        });
+        return chain;
+      })
+      .then(function (result) {
+        var report = Object.assign({ text: text }, result || {});
+        return reportReaction(report).then(function () { return report; });
+      })
+      .catch(function (error) {
+        var result = { ok: false, reason: 'fetch-error', message: String(error && error.message || error), text: text };
+        return reportReaction(result).then(function () { return result; });
+      });
+  }
   var voiceCfgPromise = null;
   function loadDshPetVoice() {
     if (voiceCfgPromise) return voiceCfgPromise;
     voiceCfgPromise = fetch(new URL(petBase + '/config', location.origin).href, { cache: 'no-store' })
       .then(function (res) { return res.ok ? res.json() : null; })
       .then(function (cfg) {
-        var main = (cfg && cfg.main) || {};
+        // dsh-pet 0.4.x 的 /config 是扁平结构；更早版本按条目分组在 main 下。
+        var root = cfg && typeof cfg === 'object' ? cfg : {};
+        var main = root.main && typeof root.main === 'object' ? root.main : root;
         var volume = Number(main.voiceVolume);
         return {
           voiceName: typeof main.voiceName === 'string' ? main.voiceName : '',
@@ -452,6 +546,14 @@
     'bad-pcm': '音频格式异常',
     'decode-error': '解码异常',
     'no-keyword': '未识别到唤醒词',
+  };
+  var REACT_LABELS = {
+    'no-pet': '未发现桌宠（dsh-pet 未运行或未配置宠物）',
+    'pet-api-unauthorized': 'DSH 拒绝了浏览器访问桌宠接口，请确认已登录 DSH',
+    'pet-config-failed': '读取桌宠配置失败，请确认 dsh-pet 正在运行',
+    'broadcast-failed': '桌宠拒绝气泡广播，请查看 dsh-pet 日志',
+    'reaction-disabled': '唤醒反应已在设置里关闭',
+    'empty-text': '反应文案为空',
   };
   function skipLabel(reason) {
     return SKIP_LABELS[reason] || reason;
@@ -687,16 +789,28 @@
     if (button.disabled) return;
     button.disabled = true;
     message('reactMsg', '正在触发…');
-    request('api/kws/react', { method: 'POST' }).then(function (data) {
-      button.disabled = false;
-      if (data && data.ok) {
-        message('reactMsg', '已触发：' + (data.text || '') +
-          (data.petId ? '（' + data.petId + (data.surface ? ' · ' + data.surface : '') + '）' : ''), 'ok');
-        speakReaction(data.text);
-      } else {
-        message('reactMsg', (data && (data.message || data.reason)) || '触发失败', 'err');
+    request('api/kws/react', { method: 'POST' }).then(function (plan) {
+      if (!plan || !plan.ok) {
+        button.disabled = false;
+        var planReason = plan && plan.reason;
+        message('reactMsg', (plan && plan.message) || REACT_LABELS[planReason] || planReason || '触发失败', 'err');
+        refresh();
+        return null;
       }
-      refresh();
+      message('reactMsg', '正在投递气泡…');
+      return broadcastReactionInBrowser(plan).then(function (data) {
+        button.disabled = false;
+        if (data && data.ok) {
+          var text = data.text || plan.text;
+          message('reactMsg', '已触发：' + text +
+            (data.petId ? '（' + data.petId + (data.surface ? ' · ' + data.surface : '') + '）' : ''), 'ok');
+          speakReaction(text);
+        } else {
+          var reason = data && data.reason;
+          message('reactMsg', (data && data.message) || REACT_LABELS[reason] || reason || '触发失败', 'err');
+        }
+        refresh();
+      });
     }).catch(function (error) { button.disabled = false; message('reactMsg', String(error), 'err'); });
   });
   $('voicePrepareBtn').addEventListener('click', function () {

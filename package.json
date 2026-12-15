@@ -1,6 +1,6 @@
 {
   "name": "dsh-pet-extend",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "dsh-pet 扩展：右键菜单打开桌宠对话；自带中文 KWS 与声纹模型的设置页，可录入声纹、自定义唤醒词（默认大肥鱼）并用 sherpa-onnx 语音唤醒；唤醒后可继续说一句命令，用 DSH 官方 SenseVoice 转成文字落到 DSH 会话。",
   "repository": {
     "type": "git",
@@ -59,7 +59,7 @@
     "安装：dsh plugin --profile <profile> add file:<本目录绝对路径>，然后重启 DSH（dsh web 则重启 dsh web）。KWS 与声纹模型已放在 models/ 并随包安装，无需手动下载。",
     "设置页：插件在 DSH 设置导航里新增「桌宠扩展设置」分区（settings.section），用同源 iframe 嵌入 /dsh-pet-extend/settings；设置统一从这里进入，桌宠右键「更多」只保留「打开桌宠对话」。也可直接访问 http://127.0.0.1:<DSH端口>/dsh-pet-extend/settings。设置与声纹保存在 ~/.dsh/dsh-pet-extend/。",
     "使用顺序：① 确认模型状态 ② 点击「开始录入」念 3 秒唤醒词 ③ 自定义唤醒词（默认「大肥鱼」）并保存 ④ 打开「语音唤醒」开关。未录入声纹时不允许启用。命中唤醒词且声纹通过后，客户端会从 /api/kws/audio 的 triggered:true 响应直接打开桌宠对话并置前主窗口，宿主广播的菜单事件只作兜底，两者 1.5 秒内去重；设置页「诊断」区显示最近事件、打开结果与唤醒反应结果。",
-    "唤醒反应：命中后调用 dsh-pet 的 POST /dsh-pet-7340/broadcast 让桌宠播放联动动画 + 气泡。注意 /broadcast 的 ?surface= 必填（缺省回 bad-request，这正是「唤醒成功但没反应」的根因），本插件按宠物 display 自动选 desktop/web（both 取 desktop），宠物睡眠中被门禁挡住时先 POST /wake 叫醒再重试；多宠物时优先发给 display 非 none 的。设置页「唤醒反应」卡片可开关/改文案/指定宠物 id，并有「测试反应」按钮（POST /api/kws/react）无需喊唤醒词即可验证。",
+    "唤醒反应：新版 DSH 的宿主侧 fetch 连插件路由都会 401，所以气泡改由浏览器同源请求 dsh-pet 的 POST /dsh-pet-7340/broadcast（宿主只返回文案/宠物 id 计划，设置页与客户端负责投递）。注意 /broadcast 的 ?surface= 必填（缺省回 bad-request，这正是「唤醒成功但没反应」的根因），本插件按宠物 display 自动选 desktop/web（both 取 desktop），宠物睡眠中被门禁挡住时先 POST /wake 叫醒再重试；多宠物时优先发给 display 非 none 的。设置页「唤醒反应」卡片可开关/改文案/指定宠物 id，并有「测试反应」按钮（先 POST /api/kws/react 取计划，再由浏览器投递）无需喊唤醒词即可验证。",
     "语音：dsh-pet 的 TTS 走 Edge 在线神经语音（voiceName: zh-CN-XiaoyiNeural），实测常因 429 限流合成失败导致「有气泡没声音」。因此广播固定 speak:false，回应文案随 /api/kws/audio 响应的 reactionText 回传；客户端朗读时优先调 dsh-pet 的 POST /dsh-pet-7340/voice/speak（读其 /config 的 main.voiceName / main.voiceVolume，音色跟随 dsh-pet 设置，且能命中 dsh-pet 自己的合成缓存，重复短语即使在线 429 也能直接播），合成失败时保持静音，不回退系统 Web Speech（避免出现与 dsh-pet 不一致的音色）。设置页「测试反应」与正常唤醒走同一套朗读逻辑。回应文案支持多行，每行一句、触发时随机选一条，默认「我在 / 你好」。",
     "可选依赖：sherpa-onnx-node（KWS 与声纹推理，建议 2.0.1+）、pinyin-pro（全量汉字拼音；缺失时用内置常用字表）。Electron 的 V8 不允许 addon 用 external ArrayBuffer 返回向量，声纹 compute 会显式传 enableExternalBuffer=false；若 DSH 未自动安装依赖，运行 npm run install:deps 或 npm install sherpa-onnx-node。",
     "麦克风：设置页打开时自动通过 DSH 主窗口（顶层 frame）调用一次 getUserMedia 触发授权弹窗，另有「申请麦克风权限」按钮可重试。声纹录入的 getUserMedia + AudioContext 整条链路优先跑在顶层 frame（Electron 常只给顶层 frame 媒体权限，仅在 iframe 内申请权限仍会被拒），失败才回退 iframe；KWS 监听本来就在主窗口。两处都按理想约束 → { audio: true } 降级。仍失败会提示检查系统默认录音设备并附设备枚举数量。KWS 引擎显示 disabled 表示「设置未启用」，不是依赖或模型缺失；先录入声纹再打开开关即可。设置分区的 iframe 已带 allow=\"microphone; autoplay\"，异常时可用页面底部链接在新窗口打开。",
