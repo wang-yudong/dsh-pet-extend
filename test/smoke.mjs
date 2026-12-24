@@ -471,6 +471,9 @@ async function checkSettingsModule() {
   assert.ok(tokenSet.size > 100, 'KWS tokens.txt 未随包提供');
   assert.equal(modelStatus().complete, true, 'KWS/声纹模型未随包提供');
   assert.equal(DEFAULT_WAKE_WORD, '大肥鱼');
+  assert.equal(DEFAULT_SETTINGS.voiceTaskDestination, 'dsh', '语音输入默认应落到 dsh 会话');
+  assert.equal(sanitizeSettings({ voiceTaskDestination: 'dsh-pet' }).voiceTaskDestination, 'dsh-pet');
+  assert.equal(sanitizeSettings({ voiceTaskDestination: 'bogus' }).voiceTaskDestination, 'dsh', '非法目标应回退 dsh');
   // 真人完整录音实测：boost 3 / 阈值 0.08~0.15 全部命中，boost 2.5 全漏，boost 4 反而崩。
   assert.equal(DEFAULT_SETTINGS.keywordsScore, 3.0, '默认唤醒加成应取真人实测可检出的值');
   assert.equal(DEFAULT_SETTINGS.keywordsThreshold, 0.15, '默认触发阈值应取真人实测可检出的值');
@@ -849,6 +852,8 @@ async function checkSettingsFlow() {
     const voiced = await postAudio(session3.sessionId);
     assert.equal(voiced.triggered, true, '命中响应应触发语音任务：' + JSON.stringify(voiced));
     assert.equal(voiced.voiceTask?.enabled, true, '命中响应应带回语音任务配置');
+    assert.equal(voiced.voiceTask.destination, 'dsh', '默认应落到 dsh 会话');
+    assert.equal(voiced.voiceTask.petId, '', '应下发指定桌宠 id 供 dsh-pet 目标使用');
     assert.equal(voiced.voiceTask.mode, 'draft', '默认应是草稿确认');
     assert.equal(voiced.voiceTask.target, 'current', '默认应接续当前会话');
     assert.equal(voiced.voiceTask.noSpeechMs, 2000);
@@ -1474,6 +1479,9 @@ function checkSettingsPageBrowserReaction() {
   assert.match(html, /petPost\('\/wake\?pet='/, '睡觉中应先 /wake 再重发');
   assert.match(html, /api\/reaction\/result/, '设置页未回报投递结果');
   assert.doesNotMatch(html, /DSH 拒绝了宿主调用桌宠接口/, '旧的重启提示应移除');
+  assert.match(html, /<option value="dsh">dsh会话（默认）<\/option>/, '设置页缺少 dsh 会话选项');
+  assert.match(html, /<option value="dsh-pet">dsh-pet会话<\/option>/, '设置页缺少 dsh-pet 会话选项');
+  assert.match(html, /voiceTaskDestination: \$\('voiceTaskDestination'\)\.value/, '设置页未保存输入目标');
 
   const client = readFileSync(pathOf('lib/client.js'), 'utf8');
   assert.match(client, /deliverReactionInBrowser/, '真实唤醒未走浏览器投递');
@@ -1836,6 +1844,104 @@ async function checkVoiceRoutes() {
   }
 }
 
+/** 语音输入落到 dsh-pet 会话：草稿填输入框、直接发送走 /chat、睡眠唤醒重试、黑名单降级。 */
+async function checkVoiceTaskPetDestination() {
+  browserStubs();
+  const calls = [];
+  const openedTabs = [];
+  const disposers = [];
+  let sleepingOnce = true;
+  let inputEvents = 0;
+  let inputValue = '';
+  class FakeTextArea {
+    constructor() { this._value = ''; }
+    get value() { return this._value; }
+    set value(v) { this._value = v; }
+    focus() {}
+    dispatchEvent(event) {
+      if (event.type === 'input') inputEvents += 1;
+      return true;
+    }
+  }
+  globalThis.HTMLTextAreaElement = FakeTextArea;
+  globalThis.Event = class {
+    constructor(type, init) { this.type = type; this.bubbles = Boolean(init?.bubbles); }
+  };
+  const fakeInput = new FakeTextArea();
+  globalThis.document.querySelector = (sel) => (sel.includes('pet-chat-input') ? fakeInput : null);
+
+  globalThis.fetch = async (rawUrl, init = {}) => {
+    const url = new URL(rawUrl);
+    calls.push({ url, init, body: init.body ? JSON.parse(init.body) : null });
+    if (url.pathname.endsWith('/dsh-pet-7340/config')) {
+      return { ok: true, status: 200, json: async () => ({ pets: [{ id: 'main', display: 'desktop' }] }) };
+    }
+    if (url.pathname.endsWith('/dsh-pet-7340/chat') && sleepingOnce) {
+      sleepingOnce = false;
+      return { ok: true, status: 200, json: async () => ({ ok: false, reason: 'sleeping' }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+
+  await import(new URL('./lib/client.js?voice-destination=1', ROOT).href);
+  const plugin = globalThis.__loaded.factory();
+  const ctx = {
+    get: (name) => (name === 'sidebarRight' ? { openTab: (kind) => openedTabs.push(kind) } : undefined),
+    effect: (fn) => {
+      const dispose = fn();
+      disposers.push(dispose);
+      return dispose;
+    },
+  };
+  plugin.apply(ctx);
+  const { landVoiceTask } = plugin._internals;
+
+  try {
+    // 1. auto：POST /chat，睡眠中先 /wake 再重发，并唤起窗口。
+    const auto = await landVoiceTask('陪我聊聊', {
+      destination: 'dsh-pet', mode: 'auto', petId: '', blockedKeywords: '删除',
+    });
+    assert.equal(auto.landed, true, 'dsh-pet 直接发送应落地成功');
+    assert.equal(auto.run, true);
+    assert.equal(auto.target, 'dsh-pet');
+    assert.equal(auto.petId, 'main', '留空应自动取显示中的第一只宠物');
+    const chats = calls.filter((c) => c.url.pathname.endsWith('/dsh-pet-7340/chat'));
+    assert.equal(chats.length, 2, '睡眠中应先 /wake 再重发一次 /chat');
+    assert.equal(chats[0].url.searchParams.get('pet'), 'main');
+    assert.equal(chats[0].url.searchParams.get('surface'), 'any');
+    assert.deepEqual(chats[0].body, { text: '陪我聊聊' });
+    assert.ok(calls.some((c) => c.url.pathname.endsWith('/dsh-pet-7340/wake')), '应唤醒睡眠中的宠物');
+    assert.ok(calls.some((c) => c.url.pathname.endsWith('/dsh-pet-7340/reveal')), '发送后应唤起窗口');
+
+    // 2. 命中黑名单：auto 降级为草稿，不发 /chat，文字填进桌宠输入框。
+    const beforeBlocked = calls.length;
+    fakeInput._value = '';
+    const blocked = await landVoiceTask('删除记录', {
+      destination: 'dsh-pet', mode: 'auto', petId: 'main', blockedKeywords: '删除',
+    });
+    assert.equal(blocked.landed, true);
+    assert.equal(blocked.run, false, '黑名单命中应降级为草稿');
+    assert.equal(calls.slice(beforeBlocked).some((c) => c.url.pathname.endsWith('/chat')), false, '降级后不应直接发送');
+    assert.equal(fakeInput.value, '删除记录', '应通过原生 setter 写入桌宠输入框');
+    assert.equal(inputEvents, 1, '应派发 input 事件触发 React 受控组件的 onChange');
+
+    // 3. draft：打开桌宠对话标签并填输入框，不调 /chat。
+    const beforeDraft = calls.length;
+    fakeInput._value = '';
+    const drafted = await landVoiceTask('今天天气怎么样', {
+      destination: 'dsh-pet', mode: 'draft', petId: 'main',
+    });
+    assert.equal(drafted.landed, true);
+    assert.equal(drafted.run, false);
+    assert.equal(drafted.mode, 'draft');
+    assert.ok(openedTabs.includes('pet-chat'), '草稿模式应打开桌宠对话标签');
+    assert.equal(fakeInput.value, '今天天气怎么样');
+    assert.equal(calls.slice(beforeDraft).some((c) => c.url.pathname.endsWith('/chat')), false, '草稿模式不应直接发送');
+  } finally {
+    for (const dispose of disposers) dispose();
+  }
+}
+
 checkSyntax();
 await checkRoute();
 await checkMenuHost();
@@ -1858,5 +1964,6 @@ await checkClientInputBridgeSlot();
 await checkSpeechBridgeUnit();
 await checkVoiceRoutes();
 await checkVoiceEndpoint();
+await checkVoiceTaskPetDestination();
 await checkPetTargetsUnit();
 console.log('dsh-pet-extend smoke test: OK');

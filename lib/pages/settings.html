@@ -207,17 +207,24 @@
 
     <section class="card">
       <h2><span class="step">语</span>语音任务</h2>
-      <p class="hint">唤醒反应说完之后，继续听一句命令，用 DSH 官方语音识别（SenseVoice，本机推理）转成文字，直接写进 DSH 会话（默认写进当前会话的草稿，你按回车才开始跑）。识别结果不朗读、也不弹桌宠气泡。识别服务来自官方「语音输入」插件，未启用时本功能自动降级为只打开桌宠对话。</p>
+      <p class="hint">唤醒反应说完之后，继续听一句命令，用 DSH 官方语音识别（SenseVoice，本机推理）转成文字，写进 DSH 会话（默认）或 dsh-pet 桌宠对话。默认只填草稿、由你确认后发送；「直接发送」需显式开启。识别结果不朗读、也不弹桌宠气泡。识别服务来自官方「语音输入」插件，未启用时本功能自动降级为只打开桌宠对话。</p>
       <div class="row between">
         <div><strong>启用语音任务</strong><div class="hint" style="margin:2px 0 0">开启后唤醒不再打开桌宠对话，改为听一句命令</div></div>
         <input type="checkbox" id="voiceTaskEnabled" aria-label="启用语音任务">
       </div>
       <div class="row between" style="margin-top:14px">
+        <label>输入到 <select id="voiceTaskDestination">
+          <option value="dsh">dsh会话（默认）</option>
+          <option value="dsh-pet">dsh-pet会话</option>
+        </select></label>
+        <span class="hint" id="voiceTaskDestinationHint">dsh-pet 使用「指定桌宠 id」，留空自动取第一只</span>
+      </div>
+      <div class="row between" style="margin-top:12px">
         <label>识别完成后 <select id="voiceTaskMode">
           <option value="draft">先填草稿（默认）</option>
           <option value="auto">直接发送</option>
         </select></label>
-        <label>命令写到 <select id="voiceTaskTarget">
+        <label id="voiceTaskTargetWrap">命令写到 <select id="voiceTaskTarget">
           <option value="current">当前会话（默认）</option>
           <option value="new">新会话</option>
         </select></label>
@@ -495,6 +502,15 @@
   }
   var state = { loaded: false, saving: false };
 
+  function syncVoiceDestination() {
+    var isPet = $('voiceTaskDestination').value === 'dsh-pet';
+    $('voiceTaskTarget').disabled = isPet;
+    $('voiceTaskTargetWrap').style.opacity = isPet ? '0.5' : '';
+    text('voiceTaskDestinationHint', isPet
+      ? '识别结果进桌宠对话，使用「指定桌宠 id」（留空自动取第一只）'
+      : 'dsh-pet 使用「指定桌宠 id」，留空自动取第一只');
+  }
+
   function renderSettings(data) {
     if (!data || !data.ok) { message('globalMsg', (data && data.reason) || '读取设置失败', 'err'); return; }
     var s = data.settings || {};
@@ -513,6 +529,8 @@
     $('reactText').value = s.reactText || '';
     $('reactPetId').value = s.reactPetId || '';
     $('voiceTaskEnabled').checked = s.voiceTaskEnabled === true;
+    $('voiceTaskDestination').value = s.voiceTaskDestination === 'dsh-pet' ? 'dsh-pet' : 'dsh';
+    syncVoiceDestination();
     $('voiceTaskMode').value = s.voiceTaskMode === 'auto' ? 'auto' : 'draft';
     $('voiceTaskTarget').value = s.voiceTaskTarget === 'current' ? 'current' : 'new';
     $('voiceTaskSilenceMs').value = s.voiceTaskSilenceMs;
@@ -758,6 +776,7 @@
       reactText: $('reactText').value,
       reactPetId: $('reactPetId').value,
       voiceTaskEnabled: $('voiceTaskEnabled').checked,
+      voiceTaskDestination: $('voiceTaskDestination').value,
       voiceTaskMode: $('voiceTaskMode').value,
       voiceTaskTarget: $('voiceTaskTarget').value,
       voiceTaskSilenceMs: Number($('voiceTaskSilenceMs').value),
@@ -772,6 +791,7 @@
   $('speakerThreshold').addEventListener('input', function () {
     text('thresholdValue', Number(this.value).toFixed(2));
   });
+  $('voiceTaskDestination').addEventListener('change', syncVoiceDestination);
   $('saveBtn').addEventListener('click', function () {
     if (state.saving) return;
     state.saving = true;
