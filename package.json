@@ -1,6 +1,6 @@
 {
   "name": "dsh-pet-extend",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "dsh-pet 扩展：右键菜单打开桌宠对话；自带中文 KWS 与声纹模型的设置页，可录入声纹、自定义唤醒词（默认大肥鱼）并用 sherpa-onnx 语音唤醒；唤醒后可继续说一句命令，用 DSH 官方 SenseVoice 转成文字落到 DSH 会话。",
   "repository": {
     "type": "git",
@@ -73,6 +73,7 @@
     "诊断：/api/kws/status 与 /api/kws/settings 的 runtime 字段会主动探测 sherpa-onnx-node 能否加载、声纹模型路径与 KWS 词表路径，设置页「模型文件」「声纹」栏显示具体错误；GET /api/status 查看菜单与端口。POST /api/kws/retry 会重新读取磁盘上的设置/词表/声纹、无条件重建 KeywordSpotter（即使当前 ready），await 重建真正结束后回报 ok/state/restarts/keywords，失败则 503 带 reason；旧实现 fire-and-forget 且无条件 200，设置页立刻刷新时状态毫无变化，看起来像「重新初始化没反应」。status 里的 restarts 可用来确认重建真的发生过。注意它只重建 native 语音引擎，不会重载插件 JS 代码，修改插件源码后必须重启 DSH。设置页诊断在「解码数>100 且检测 0」时提示换成四字/叠词、放慢发音，在「检测>0 且触发 0」时提示看声纹门槛与冷却。声纹录入异常一律返回 JSON 400（带 reason/message）并写入 DSH 日志，不会再让 DSH 返回非 JSON 400 使前端只显示「HTTP 400」。",
     "语音任务：唤醒反应说完后继续听一句命令（复用 KWS 已开的麦克风流，不额外 getUserMedia），客户端用能量端点检测截断（说完静音 voiceTaskSilenceMs 默认 2000ms；开始听后 noSpeechMs 默认 2000ms 没开口就静默放弃、不朗读不提示），把原始 16k Int16 PCM 交给宿主 /api/voice/command，宿主用 ctx.speechToText（官方 SenseVoice，本机推理）转成文字，再按 voiceTaskMode(draft|auto) × voiceTaskTarget(current|new，默认 current 接续当前会话) 落地：draft+current 走 conversation.input.overlay 槽位拿到的 inputActions.insertText（插到光标处，不覆盖用户正在写的草稿）、auto+current 用 setDraft 整条替换后 submit（避免把半截草稿一起发出去）、draft+new 走 uiWorkspace.startSession({prompt}) 只填草稿、auto+new 自己 sessions.create() 后 binding.session.prompt('queue') 并 openSession 跳转；当前会话拿不到输入面板时自动退回新会话。auto 命中黑名单（删除/重置/发布/push 等）自动降级成草稿。语音任务开启时唤醒不再打开 pet-chat（宿主不再广播 open 事件），听命令期间（/api/voice/listen 设置的时间窗）重复命中既不开对话也不做唤醒反应，避免朗读被麦克风录进命令。官方插件只是一个挂在 conversation.input.activity 的 React 组件，没有服务也没有快捷键，外部无法触发，因此本插件直接调用它背后的同一个宿主服务；服务缺失（未启用 voice-input bundle）时自动降级为只打开桌宠对话，并在设置页写明原因。识别结果不朗读、也不弹桌宠气泡（只有开始听命令时的「我在听」气泡），文字只出现在会话草稿/消息里。",
     "config 结构兼容：dsh-pet 0.4.x 起 GET /config 变成扁平结构（pets 在顶层、voiceName 在顶层），更早的版本是按条目分组（main.pets / main.voiceName）。collectPetTargets() 两种都认（扁平优先，同一 id 去重），客户端读音色也用 root.main ?? root。只认旧结构时会一只宠物都发现不到，表现为「唤醒后有声音逻辑但没气泡、没联动动画」，同时也会把 voiceName 取成空串、朗读退回 dsh-pet 的配置默认值。",
+    "右键菜单后台唤起：DSH 主窗口不在前台时，页内 window.focus() 无法把 Electron 窗口提到前台；客户端在 sidebarRight.openTab('pet-chat') 后再请求 dsh-pet 的 POST /reveal（宿主拉起自己，实测返回 revealed:true）。同时读取 dsh-pet 同页的 petApi7340.menuEvents 镜像与宿主 /api/menu-event 长轮询双通道，1.2 秒内去重，避免后台长轮询被 Chromium 节流导致点「更多 → 打开桌宠对话」没反应。",
     "依赖：菜单功能只需要已安装的 dsh-pet；语音唤醒还需要可选的 sherpa-onnx-node；语音任务额外需要 DSH 官方语音输入插件（@deepseek-ai/dsh-experimental-voice-input-bundle，未启用则降级）；不修改 dsh-pet 源码与 DSH 内核。"
   ]
 }

@@ -1315,10 +1315,61 @@ async function checkClientOpensOriginalChat(available = true) {
     assert.deepEqual(openedTabs, ['pet-chat'], '没有打开原本的桌宠对话标签');
     assert.equal(result.ok, true);
     assert.equal(result.method, 'sidebarRight.openTab');
+    assert.ok(calls.some((call) => call.url.pathname.endsWith('/dsh-pet-7340/reveal') && call.init.method === 'POST'),
+      '打开标签后没有调用 dsh-pet /reveal 把后台 DSH 窗口提到前台');
   } else {
     assert.equal(openedTabs.length, 0);
     assert.equal(result.ok, false);
   }
+  for (const dispose of disposers) dispose();
+}
+
+/** DSH 窗口后台时：同页菜单镜像先消费点击并唤起窗口，长轮询重复事件不能重复打开。 */
+async function checkMenuMirrorAndReveal() {
+  browserStubs();
+  const calls = [];
+  const openedTabs = [];
+  let mirrorDelivered = false;
+  globalThis.fetch = async (rawUrl, init = {}) => {
+    calls.push({ url: new URL(rawUrl), init });
+    return { ok: true, status: 200, json: async () => ({ ok: true, events: [] }) };
+  };
+
+  await import(new URL('./lib/client.js?menu-mirror=1', ROOT).href);
+  const plugin = globalThis.__loaded.factory();
+  assert.equal(plugin._internals.MENU_OWNER, 'dsh-pet-extend');
+  const disposers = [];
+  const ctx = {
+    get: (name) => {
+      if (name === 'sidebarRight') return { openTab: (kind) => openedTabs.push(kind) };
+      if (name === 'petApi7340') {
+        return {
+          menuEvents: (owner) => {
+            assert.equal(owner, 'dsh-pet-extend');
+            if (mirrorDelivered) return { ok: true, events: {} };
+            mirrorDelivered = true;
+            return { ok: true, events: { '打开桌宠对话': 'main' } };
+          },
+        };
+      }
+      return undefined;
+    },
+    effect: (fn) => { const dispose = fn(); disposers.push(dispose); return dispose; },
+  };
+  plugin.apply(ctx);
+  await tick(600);
+
+  assert.deepEqual(openedTabs, ['pet-chat'], '同页菜单镜像没有打开桌宠对话');
+  assert.ok(calls.some((call) => call.url.pathname.endsWith('/dsh-pet-7340/reveal') && call.init.method === 'POST'),
+    '没有调用 dsh-pet /reveal 把后台 DSH 窗口提到前台');
+  const openResults = calls.filter((call) => call.url.pathname.endsWith('/api/open-result'));
+  assert.equal(openResults.length, 1, '同页镜像应只回报一次打开结果');
+  assert.equal(JSON.parse(openResults[0].init.body).source, 'menu-mirror');
+
+  // 宿主长轮询随后拿到同一次点击：1.2 秒内去重，不能重复打开。
+  plugin._internals.handleMenuOpen({ label: '打开桌宠对话', pet: 'main', source: 'menu-event' });
+  await tick(50);
+  assert.deepEqual(openedTabs, ['pet-chat'], '两条通道没有对同一次点击去重');
   for (const dispose of disposers) dispose();
 }
 
@@ -1798,6 +1849,7 @@ await checkWakeReaction();
 await checkSettingsPageBrowserReaction();
 await checkClientOpensOriginalChat(true);
 await checkClientOpensOriginalChat(false);
+await checkMenuMirrorAndReveal();
 await checkClientWakeAudio();
 await checkClientWakeAudio(true); // 第一档约束抛 NotFoundError 时降级重试
 await checkClientWakeAudio(false, false); // 长轮询事件完全失效时，仍应从 audio 响应打开对话
