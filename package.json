@@ -1,6 +1,6 @@
 {
   "name": "dsh-pet-extend",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "description": "dsh-pet 扩展：右键菜单打开桌宠对话；自带中文 KWS 与声纹模型的设置页，可录入声纹、自定义唤醒词（默认大肥鱼）并用 sherpa-onnx 语音唤醒；唤醒后可继续说一句命令，用 DSH 官方 SenseVoice 转成文字落到 DSH 会话或 dsh-pet 桌宠对话。",
   "repository": {
     "type": "git",
