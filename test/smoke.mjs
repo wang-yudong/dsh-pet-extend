@@ -1942,6 +1942,176 @@ async function checkVoiceTaskPetDestination() {
   }
 }
 
+async function checkWorkStatusRelay() {
+  globalThis.fetch = realFetch;
+  const { createWorkStatusRelay, createHookServer } = await import(new URL('./lib/work-status.js', ROOT).href);
+  const dataDir = mkdtempSync(join(tmpdir(), 'dsh-pet-extend-hook-'));
+  const portFile = join(dataDir, 'hook-port.json');
+  let relay = null;
+  let hookServer = null;
+  try {
+    relay = createWorkStatusRelay({
+      config: { celebrateMs: 60, terminalKeep: 140, waitHoldMs: 60, waitTtlMs: 200, activeTtl: 150 },
+    });
+    let r = relay.applyEvent({ source: 'CodeBuddy', state: 'working', task: '正在执行' });
+    assert.equal(r.state, 'working');
+    assert.equal(r.task, 'CodeBuddy·正在执行');
+    assert.equal(r.delivered, false, '未 ack 前应等待浏览器投递');
+    r = relay.applyEvent({ source: 'WorkBuddy', state: 'thinking', task: '想一下' });
+    assert.equal(r.state, 'working', 'working 优先级高于 thinking');
+    assert.equal(r.task, 'WorkBuddy/CodeBuddy·正在执行', '多来源并列且顺序固定');
+    r = relay.applyEvent({ source: 'CodeBuddy', state: 'waiting', task: '等待授权' });
+    assert.equal(r.state, 'waiting', 'waiting 压过 working');
+    assert.equal(r.task, 'CodeBuddy·等待确认');
+    r = relay.applyEvent({ source: 'CodeBuddy', state: 'working', task: '继续跑' });
+    assert.equal(r.state, 'waiting', '等待最短展示期内 working 不覆盖 waiting');
+    await tick(90);
+    r = relay.applyEvent({ source: 'WorkBuddy', state: 'success', task: '任务完成' });
+    assert.equal(r.state, 'success');
+    assert.equal(r.phase, 'celebrate', '完成动画独占窗口应压过其它来源');
+    relay.markDelivered(r.rev, 'client');
+    assert.equal(relay.snapshot().delivered, true);
+    r = relay.applyEvent({ source: 'CodeBuddy', state: 'working', task: '字'.repeat(60) });
+    assert.ok(Array.from(r.task.replace('CodeBuddy·', '')).length <= 40, 'task 应按码点截断到 40');
+    relay.stop();
+
+    const relay2 = createWorkStatusRelay();
+    hookServer = createHookServer(relay2, { port: 0, portFile, token: 'secret-token' });
+    const port = await hookServer.start();
+    const base = `http://127.0.0.1:${port}`;
+    const bad = await fetch(base + '/work-status', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ source: 'CodeBuddy', state: 'working', token: 'wrong' }),
+    });
+    assert.equal(bad.status, 401, 'hook 接口必须校验 token');
+    const ok = await fetch(base + '/work-status', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ source: 'CodeBuddy', state: 'success', task: '任务完成', token: 'secret-token' }),
+    });
+    assert.equal(ok.status, 200);
+    const body = await ok.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.state, 'success');
+    assert.equal(body.task, 'CodeBuddy·任务完成');
+    assert.equal(body.delivered, false);
+    const file = JSON.parse(readFileSync(portFile, 'utf8'));
+    assert.equal(file.port, port);
+    assert.equal(file.token, 'secret-token');
+    assert.equal((await (await fetch(base + '/health')).json()).ok, true);
+    const idle = await fetch(base + '/work-status', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ source: 'CodeBuddy', state: null, token: 'secret-token' }),
+    }).then((res) => res.json());
+    assert.equal(idle.state, null, 'state:null 应清除本来源状态');
+
+    // 端口被占用时顺延到下一个可用端口，避免和其它本机服务抢端口。
+    const blocker = createServer((_req, res) => res.end());
+    await new Promise((resolve) => blocker.listen(0, '127.0.0.1', resolve));
+    const blockedPort = blocker.address().port;
+    const fallback = createHookServer(createWorkStatusRelay(), {
+      port: blockedPort, portFile: join(dataDir, 'hook-port-2.json'), token: 'secret-token',
+    });
+    try {
+      const actual = await fallback.start();
+      assert.equal(actual, blockedPort + 1, '端口冲突应顺延');
+    } finally {
+      await fallback.stop();
+      await new Promise((resolve) => blocker.close(resolve));
+    }
+  } finally {
+    await hookServer?.stop();
+    relay?.stop();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+}
+
+async function checkHookApiRoute() {
+  globalThis.fetch = realFetch;
+  const dataDir = mkdtempSync(join(tmpdir(), 'dsh-pet-extend-hook-route-'));
+  const portFile = join(dataDir, 'hook-port.json');
+  const routes = [];
+  let cleanup = () => {};
+  const ctx = {
+    webServer: { port: 62364, register(spec) { routes.push(spec); return () => {}; } },
+    effect(fn) { cleanup = fn(); return cleanup; },
+    logger: { info() {}, warn() {} },
+  };
+  const { apply } = await import(new URL('./lib/index.js', ROOT).href);
+  apply(ctx, {
+    menu: false, dataDir, kws: { enabled: false },
+    hookPort: 0, hookPortFile: portFile, hookToken: 'route-token',
+  });
+  let file = null;
+  for (let i = 0; i < 40 && !file; i += 1) {
+    try { file = JSON.parse(readFileSync(portFile, 'utf8')); } catch { await tick(20); }
+  }
+  assert.ok(file?.port > 0, 'Hook 独立端口未启动');
+  const server = createServer((req, res) => void routes[0].handler(req, res));
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const status = await (await fetch(base + '/dsh-pet-extend/api/status')).json();
+    assert.equal(status.hookApi.enabled, true);
+    assert.equal(status.hookApi.port, file.port);
+    const posted = await fetch(`http://127.0.0.1:${file.port}/work-status`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-dsh-pet-extend-token': 'route-token' },
+      body: JSON.stringify({ source: 'CodeBuddy', state: 'working', task: '正在执行' }),
+    });
+    assert.equal(posted.status, 200);
+    const projection = await (await fetch(base + '/dsh-pet-extend/api/work-status-projection')).json();
+    assert.equal(projection.state, 'working');
+    assert.equal(projection.task, 'CodeBuddy·正在执行');
+    assert.equal(projection.delivered, false);
+    const ack = await jsonPost(base, 'api/work-status-projection/ack', { rev: projection.rev });
+    assert.equal(ack.ok, true);
+    assert.equal(ack.delivered, true, '浏览器 ack 后应标记已投递');
+  } finally {
+    server.close();
+    cleanup();
+    assert.equal(existsSync(portFile), false, '卸载插件应清理端口文件');
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+}
+
+async function checkClientWorkStatusProjection() {
+  browserStubs();
+  const calls = [];
+  let projection = { ok: true, rev: 1, state: 'working', task: 'CodeBuddy·正在执行', delivered: false };
+  globalThis.fetch = async (rawUrl, init = {}) => {
+    const url = new URL(rawUrl);
+    calls.push({ url, init });
+    if (url.pathname.endsWith('/api/work-status-projection')) return { ok: true, json: async () => projection };
+    if (url.pathname.endsWith('/dsh-pet-7340/state')) {
+      return { ok: true, json: async () => ({ sections: { workStatus: { data: { state: null, task: null } } } }) };
+    }
+    return { ok: true, json: async () => ({ ok: true }) };
+  };
+  const { require } = settingsUiStubs();
+  await import(new URL('./lib/client.js?work-status-projection=1', ROOT).href);
+  const plugin = globalThis.__loaded.factory(require);
+  const disposers = [];
+  plugin.apply({
+    effect: (fn) => { const dispose = fn(); disposers.push(dispose); return dispose; },
+  });
+  try {
+    await tick(650);
+    assert.ok(calls.some((c) => c.url.pathname.endsWith('/dsh-pet-7340/work-status')
+      && c.init.method === 'POST'
+      && JSON.parse(c.init.body).state === 'working'), '浏览器未同源兜底写入工作状态');
+    assert.ok(calls.some((c) => c.url.pathname.endsWith('/api/work-status-projection/ack')
+      && JSON.parse(c.init.body).rev === 1), '投递后未向宿主回 ack');
+    const before = calls.length;
+    projection = { ...projection, delivered: true };
+    await tick(600);
+    assert.equal(calls.filter((c) => c.url.pathname.endsWith('/dsh-pet-7340/work-status')).length, 1,
+      '已投递的投影不应重复写入，避免重置桌宠动画');
+    assert.ok(calls.length >= before);
+  } finally {
+    for (const dispose of disposers) dispose();
+    globalThis.fetch = realFetch;
+  }
+}
+
 checkSyntax();
 await checkRoute();
 await checkMenuHost();
@@ -1966,4 +2136,7 @@ await checkVoiceRoutes();
 await checkVoiceEndpoint();
 await checkVoiceTaskPetDestination();
 await checkPetTargetsUnit();
+await checkWorkStatusRelay();
+await checkHookApiRoute();
+await checkClientWorkStatusProjection();
 console.log('dsh-pet-extend smoke test: OK');

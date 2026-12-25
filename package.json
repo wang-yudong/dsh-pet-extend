@@ -18,6 +18,7 @@
     "./kws": "./lib/kws.js",
     "./settings": "./lib/settings.js",
     "./voiceprint": "./lib/voiceprint.js",
+    "./work-status": "./lib/work-status.js",
     "./models": "./lib/models.js",
     "./package.json": "./package.json"
   },
