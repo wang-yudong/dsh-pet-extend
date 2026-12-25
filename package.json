@@ -1,6 +1,6 @@
 {
   "name": "dsh-pet-extend",
-  "version": "0.4.5",
+  "version": "0.4.6",
   "description": "dsh-pet 扩展：右键菜单打开桌宠对话；自带中文 KWS 与声纹模型的设置页，可录入声纹、自定义唤醒词（默认大肥鱼）并用 sherpa-onnx 语音唤醒；唤醒后可继续说一句命令，用 DSH 官方 SenseVoice 转成文字落到 DSH 会话或 dsh-pet 桌宠对话。",
   "repository": {
     "type": "git",
@@ -76,6 +76,7 @@
     "config 结构兼容：dsh-pet 0.4.x 起 GET /config 变成扁平结构（pets 在顶层、voiceName 在顶层），更早的版本是按条目分组（main.pets / main.voiceName）。collectPetTargets() 两种都认（扁平优先，同一 id 去重），客户端读音色也用 root.main ?? root。只认旧结构时会一只宠物都发现不到，表现为「唤醒后有声音逻辑但没气泡、没联动动画」，同时也会把 voiceName 取成空串、朗读退回 dsh-pet 的配置默认值。",
     "右键菜单后台唤起：DSH 主窗口不在前台时，页内 window.focus() 无法把 Electron 窗口提到前台；客户端在 sidebarRight.openTab('pet-chat') 后再请求 dsh-pet 的 POST /reveal（宿主拉起自己，实测返回 revealed:true）。同时读取 dsh-pet 同页的 petApi7340.menuEvents 镜像与宿主 /api/menu-event 长轮询双通道，1.2 秒内去重，避免后台长轮询被 Chromium 节流导致点「更多 → 打开桌宠对话」没反应。",
     "语音输入目标（Issue #1）：设置页「输入到」可选 dsh会话（默认，保持原有行为）或 dsh-pet会话；目标为 dsh-pet 时继续跟随「识别完成后」的 draft/auto，draft 打开桌宠对话并往 React 受控 textarea.pet-chat-input 用原生 value setter + input 事件填草稿，auto 走浏览器同源 POST /dsh-pet-7340/chat?pet=<id>&surface=any（睡眠中先 /wake 再重发），两条路径都调 /reveal 把窗口提到前台；宠物 id 跟随「指定桌宠 id」，留空自动取显示中的第一只。",
+    "非会话页面打开对话：DSH 的 sidebarRight.openTab('pet-chat') 只作用于当前挂载的会话，主窗口停在设置等非会话页面时会抛 `sidebarRight: no session surface is mounted` 并打断菜单事件循环。客户端捕获该异常，先 layout.selectPanel(null) 切回会话面板并立即同步重试（必要时等会话 surface 挂载，或经 uiWorkspace.openSession/startSession 恢复会话），再打开文件并 /reveal；打开异常不再中断 /api/menu-event 与同页菜单镜像。",
     "依赖：菜单功能只需要已安装的 dsh-pet；语音唤醒还需要可选的 sherpa-onnx-node；语音任务额外需要 DSH 官方语音输入插件（@deepseek-ai/dsh-experimental-voice-input-bundle，未启用则降级）；不修改 dsh-pet 源码与 DSH 内核。"
   ]
 }

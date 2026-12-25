@@ -1378,6 +1378,98 @@ async function checkMenuMirrorAndReveal() {
   for (const dispose of disposers) dispose();
 }
 
+/** 主窗口停在非会话页面时，sidebarRight.openTab 会抛 no session surface is mounted；需先切回会话。 */
+async function checkClientOpensChatFromNonSessionPage() {
+  browserStubs();
+  const calls = [];
+  const openedTabs = [];
+  const panels = [];
+  let sessionMounted = false;
+  globalThis.fetch = async (rawUrl, init = {}) => {
+    calls.push({ url: new URL(rawUrl), init });
+    return { ok: true, status: 200, json: async () => ({ ok: true, events: [] }) };
+  };
+
+  await import(new URL('./lib/client.js?non-session=1', ROOT).href);
+  const plugin = globalThis.__loaded.factory();
+  const disposers = [];
+  const ctx = {
+    get: (name) => {
+      if (name === 'sidebarRight') return {
+        openTab: (kind) => {
+          if (!sessionMounted) throw new Error('sidebarRight: no session surface is mounted');
+          openedTabs.push(kind);
+        },
+      };
+      if (name === 'layout') return {
+        selectPanel: (id) => {
+          panels.push(id);
+          if (id === null) sessionMounted = true;
+        },
+      };
+      return undefined;
+    },
+    effect: (fn) => { const dispose = fn(); disposers.push(dispose); return dispose; },
+  };
+  plugin.apply(ctx);
+  await plugin._internals.handleMenuOpen({ label: '打开桌宠对话', pet: 'main', source: 'menu-mirror' });
+  await tick(50);
+
+  assert.deepEqual(panels, [null], '非会话页面没有先切回会话面板');
+  assert.deepEqual(openedTabs, ['pet-chat'], '切回会话后没有打开桌宠对话标签');
+  const openResult = calls.find((call) => call.url.pathname.endsWith('/api/open-result'));
+  assert.ok(openResult, '没有回报打开结果');
+  const result = JSON.parse(openResult.init.body);
+  assert.equal(result.ok, true);
+  assert.equal(result.switchedToConversation, true);
+  assert.ok(calls.some((call) => call.url.pathname.endsWith('/dsh-pet-7340/reveal')),
+    '切回会话并打开标签后没有唤起主窗口');
+  for (const dispose of disposers) dispose();
+}
+
+/** 切回会话面板后仍没有选中会话时，打开已有会话再重试 pet-chat。 */
+async function checkClientOpensChatWithoutSelectedSession() {
+  browserStubs();
+  const calls = [];
+  const openedTabs = [];
+  const openedSessions = [];
+  let sessionMounted = false;
+  globalThis.fetch = async (rawUrl, init = {}) => {
+    calls.push({ url: new URL(rawUrl), init });
+    return { ok: true, status: 200, json: async () => ({ ok: true, events: [] }) };
+  };
+
+  await import(new URL('./lib/client.js?no-selected-session=1', ROOT).href);
+  const plugin = globalThis.__loaded.factory();
+  const disposers = [];
+  const ctx = {
+    get: (name) => {
+      if (name === 'sidebarRight') return {
+        openTab: (kind) => {
+          if (!sessionMounted) throw new Error('sidebarRight: no session surface is mounted');
+          openedTabs.push(kind);
+        },
+      };
+      if (name === 'layout') return { selectPanel: () => {} };
+      if (name === 'sessions') return { list: { getSnapshot: () => ({ ids: ['sess-1'] }) } };
+      if (name === 'uiWorkspace') return {
+        openSession: (id) => { openedSessions.push(id); sessionMounted = true; },
+      };
+      return undefined;
+    },
+    effect: (fn) => { const dispose = fn(); disposers.push(dispose); return dispose; },
+  };
+  plugin.apply(ctx);
+  await plugin._internals.handleMenuOpen({ label: '打开桌宠对话', pet: 'main', source: 'menu-event' });
+  await tick(50);
+
+  assert.deepEqual(openedSessions, ['sess-1'], '没有恢复已有会话');
+  assert.deepEqual(openedTabs, ['pet-chat'], '恢复会话后没有打开桌宠对话标签');
+  const openResult = calls.find((call) => call.url.pathname.endsWith('/api/open-result'));
+  assert.equal(JSON.parse(openResult.init.body).ok, true);
+  for (const dispose of disposers) dispose();
+}
+
 /** 唤醒命中后，宿主只生成浏览器投递计划；即使 dsh-pet 路由全部 401，也不应自己发请求。 */
 async function checkWakeReaction() {
   const petCalls = [];
@@ -2126,6 +2218,8 @@ await checkSettingsPageBrowserReaction();
 await checkClientOpensOriginalChat(true);
 await checkClientOpensOriginalChat(false);
 await checkMenuMirrorAndReveal();
+await checkClientOpensChatFromNonSessionPage();
+await checkClientOpensChatWithoutSelectedSession();
 await checkClientWakeAudio();
 await checkClientWakeAudio(true); // 第一档约束抛 NotFoundError 时降级重试
 await checkClientWakeAudio(false, false); // 长轮询事件完全失效时，仍应从 audio 响应打开对话
